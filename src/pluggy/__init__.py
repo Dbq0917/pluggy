@@ -1,5 +1,6 @@
 __all__ = [
     "HookCallError",
+    "HookCallStats",
     "HookCaller",
     "HookImpl",
     "HookRelay",
@@ -25,6 +26,7 @@ from ._manager import PluginManager
 from ._manager import PluginValidationError
 from ._result import HookCallError
 from ._result import Result
+from ._stats import HookCallStats
 from ._warnings import PluggyTeardownRaisedWarning
 from ._warnings import PluggyWarning
 

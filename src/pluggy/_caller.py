@@ -8,6 +8,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
+from time import perf_counter
 from typing import Any
 from typing import Final
 from typing import final
@@ -21,6 +22,8 @@ from ._decorators import _Namespace
 from ._decorators import HookSpec
 from ._impl import _Plugin
 from ._impl import HookImpl
+from ._stats import HookCallStats
+from ._stats import HookStatsRecorder
 
 
 _HookExec: TypeAlias = Callable[
@@ -60,6 +63,7 @@ class HookCaller:
         "_call_history",
         "_hookexec",
         "_hookimpls",
+        "_stats_recorder",
         "name",
         "spec",
     )
@@ -70,11 +74,15 @@ class HookCaller:
         hook_execute: _HookExec,
         specmodule_or_class: _Namespace | None = None,
         spec_opts: HookspecOpts | None = None,
+        stats_recorder: HookStatsRecorder | None = None,
     ) -> None:
         """:meta private:"""
         #: Name of the hook getting called.
         self.name: Final = name
         self._hookexec: Final = hook_execute
+        # Thread-safe aggregator for per-hook call statistics. ``None`` when
+        # the caller was constructed directly without a plugin manager.
+        self._stats_recorder: Final[HookStatsRecorder | None] = stats_recorder
         # The hookimpls list. The caller iterates it *in reverse*. Format:
         # 1. trylast nonwrappers
         # 2. nonwrappers
@@ -123,6 +131,18 @@ class HookCaller:
     def get_hookimpls(self) -> list[HookImpl]:
         """Get all registered hook implementations for this hook."""
         return self._hookimpls.copy()
+
+    def get_stats(self) -> HookCallStats | None:
+        """Return an immutable snapshot of this hook's call statistics.
+
+        The snapshot covers the number of calls, the total/maximum/most
+        recent call duration (in seconds). Returns ``None`` when no call has
+        been recorded for this caller yet, or when the caller was created
+        without a statistics recorder.
+        """
+        if self._stats_recorder is None:
+            return None
+        return self._stats_recorder.snapshot(self.name)
 
     def _add_hookimpl(self, hookimpl: HookImpl) -> None:
         """Add an implementation to the callback chain."""
@@ -194,9 +214,17 @@ class HookCaller:
         self._verify_all_args_are_provided(call_kwargs)
         firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
         # Copy because plugins may register other plugins during iteration (#438).
-        return self._hookexec(
-            self.name, self._hookimpls.copy(), call_kwargs, firstresult
-        )
+        hookimpls = self._hookimpls.copy()
+        recorder = self._stats_recorder
+        if recorder is None:
+            return self._hookexec(self.name, hookimpls, call_kwargs, firstresult)
+        started_at = perf_counter()
+        try:
+            # Timing brackets the whole dispatch (wrappers and tracing too);
+            # the record runs in finally so failing calls are accounted for.
+            return self._hookexec(self.name, hookimpls, call_kwargs, firstresult)
+        finally:
+            recorder.record(self.name, perf_counter() - started_at)
 
     def call_historic(
         self,
@@ -219,7 +247,16 @@ class HookCaller:
         # Historizing hooks don't return results.
         # Remember firstresult isn't compatible with historic.
         # Copy because plugins may register other plugins during iteration (#438).
-        res = self._hookexec(self.name, self._hookimpls.copy(), kwargs, False)
+        hookimpls = self._hookimpls.copy()
+        recorder = self._stats_recorder
+        if recorder is None:
+            res = self._hookexec(self.name, hookimpls, kwargs, False)
+        else:
+            started_at = perf_counter()
+            try:
+                res = self._hookexec(self.name, hookimpls, kwargs, False)
+            finally:
+                recorder.record(self.name, perf_counter() - started_at)
         if result_callback is None:
             return
         if isinstance(res, list):
@@ -259,7 +296,14 @@ class HookCaller:
                 i -= 1
             hookimpls.insert(i + 1, hookimpl)
         firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
-        return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+        recorder = self._stats_recorder
+        if recorder is None:
+            return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+        started_at = perf_counter()
+        try:
+            return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+        finally:
+            recorder.record(self.name, perf_counter() - started_at)
 
     def _maybe_apply_history(self, method: HookImpl) -> None:
         """Apply call history to a new hookimpl if it is marked as historic."""
@@ -301,6 +345,9 @@ class _SubsetHookCaller(HookCaller):
         self._remove_plugins = remove_plugins
         self.name = orig.name  # type: ignore[misc]
         self._hookexec = orig._hookexec  # type: ignore[misc]
+        # Subset calls are calls to the same hook, so they are aggregated into
+        # the original caller's statistics.
+        self._stats_recorder = orig._stats_recorder  # type: ignore[misc]
 
     @property  # type: ignore[misc]
     def _hookimpls(self) -> list[HookImpl]:

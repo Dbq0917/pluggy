@@ -27,6 +27,8 @@ from ._hooks import HookRelay
 from ._hooks import HookspecOpts
 from ._hooks import normalize_hookimpl_opts
 from ._result import Result
+from ._stats import HookCallStats
+from ._stats import HookStatsRecorder
 
 
 if TYPE_CHECKING:
@@ -168,6 +170,9 @@ class PluginManager:
             "pluginmanage"
         )
         self._inner_hookexec = _multicall
+        #: Thread-safe per-hook call statistics, aggregated from HookCaller
+        #: timings and exposed through :meth:`get_hook_stats`.
+        self._stats_recorder: Final[HookStatsRecorder] = HookStatsRecorder()
 
     def _hookexec(
         self,
@@ -248,7 +253,11 @@ class PluginManager:
         for hook_name, hookimpl, verified in hookimpls:
             hook = getattr(self.hook, hook_name, None)
             if hook is None:
-                hook = HookCaller(hook_name, self._hookexec)
+                hook = HookCaller(
+                    hook_name,
+                    self._hookexec,
+                    stats_recorder=self._stats_recorder,
+                )
                 setattr(self.hook, hook_name, hook)
             elif not verified and hook.has_spec():
                 # An earlier impl's historic replay added this spec after the
@@ -364,7 +373,13 @@ class PluginManager:
             if spec_opts is not None:
                 hc: HookCaller | None = getattr(self.hook, name, None)
                 if hc is None:
-                    hc = HookCaller(name, self._hookexec, module_or_class, spec_opts)
+                    hc = HookCaller(
+                        name,
+                        self._hookexec,
+                        module_or_class,
+                        spec_opts,
+                        stats_recorder=self._stats_recorder,
+                    )
                     setattr(self.hook, name, hc)
                 else:
                     # Plugins registered this hook without knowing the spec.
@@ -584,6 +599,28 @@ class PluginManager:
             if any(impl.plugin is plugin for impl in hookcaller.get_hookimpls()):
                 hookcallers.append(hookcaller)
         return hookcallers
+
+    def get_hook_stats(self) -> dict[str, HookCallStats]:
+        """Return immutable call-statistics snapshots for every called hook.
+
+        Each value is a :class:`~pluggy.HookCallStats` snapshot keyed by hook
+        name, containing the call count and the total, maximum and most
+        recent call duration (in seconds).
+
+        Updates are aggregated under a lock, so the counts stay exact when
+        the same hook is called concurrently from multiple threads. The
+        returned mapping and its snapshots are point-in-time copies; later
+        calls do not mutate them.
+        """
+        return self._stats_recorder.snapshots()
+
+    def get_hook_call_stats(self, hook_name: str) -> HookCallStats | None:
+        """Return the immutable statistics snapshot for one hook.
+
+        Returns ``None`` if the hook has not been called yet (or no such hook
+        exists).
+        """
+        return self._stats_recorder.snapshot(hook_name)
 
     def add_hookcall_monitoring(
         self, before: _BeforeTrace, after: _AfterTrace

@@ -1,10 +1,13 @@
 from collections.abc import Callable
 from collections.abc import Generator
 from collections.abc import Sequence
+import threading
+import time
 from typing import TypeVar
 
 import pytest
 
+from pluggy import HookCallStats
 from pluggy import HookimplMarker
 from pluggy import HookspecMarker
 from pluggy import PluginManager
@@ -533,3 +536,95 @@ def test_remove_plugin_not_found_raises(hc: HookCaller, pm: PluginManager) -> No
     # the failed removal must not have touched the existing registration
     assert len(hc.get_hookimpls()) == 1
     pm.unregister(plugin)
+
+
+def test_hook_call_stats_single_thread(hc: HookCaller, pm: PluginManager) -> None:
+    """A single-threaded sequence is aggregated into an immutable snapshot."""
+    delays = (0.002, 0.004, 0.006)
+    slept: list[float] = []
+
+    class SlowPlugin:
+        @hookimpl
+        def he_method1(self, arg: int) -> int:
+            if len(slept) < len(delays):
+                delay = delays[len(slept)]
+                slept.append(delay)
+                time.sleep(delay)
+            return arg
+
+    pm.register(SlowPlugin())
+
+    assert pm.get_hook_call_stats("he_method1") is None
+    assert pm.get_hook_stats() == {}
+
+    for index in range(3):
+        assert hc(arg=index) == [index]
+
+    snapshot = pm.get_hook_call_stats("he_method1")
+    assert isinstance(snapshot, HookCallStats)
+    assert snapshot.name == "he_method1"
+    assert snapshot.call_count == 3
+    # The timings actually bracket the plugin execution (with slack for busy CI).
+    assert snapshot.last_time >= delays[-1] * 0.9
+    assert snapshot.max_time >= delays[-1] * 0.9
+    assert snapshot.total_time >= sum(delays) * 0.9
+    assert snapshot.last_time <= snapshot.max_time
+    assert snapshot.max_time <= snapshot.total_time
+    assert hc.get_stats() == snapshot
+
+    # Snapshots are point-in-time and immutable.
+    earlier = snapshot
+    assert hc(arg=99) == [99]
+    later = pm.get_hook_call_stats("he_method1")
+    assert later is not None
+    assert earlier.call_count == 3
+    assert later.call_count == 4
+    with pytest.raises(AttributeError):
+        earlier.call_count = 100  # type: ignore[misc]
+
+    all_stats = pm.get_hook_stats()
+    assert list(all_stats) == ["he_method1"]
+    assert all_stats["he_method1"] == later
+
+
+def test_hook_call_stats_concurrent(hc: HookCaller, pm: PluginManager) -> None:
+    """Concurrent calls to one hook never lose counts behind the stats lock."""
+
+    class Plugin:
+        @hookimpl
+        def he_method1(self, arg: int) -> int:
+            return arg
+
+    pm.register(Plugin())
+
+    thread_count = 16
+    calls_per_thread = 250
+    expected_calls = thread_count * calls_per_thread
+    release = threading.Barrier(thread_count)
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            release.wait()
+            for index in range(calls_per_thread):
+                assert hc(arg=index) == [index]
+        except BaseException as exc:  # pragma: no cover - re-checked below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(thread_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == [], errors
+
+    stats = pm.get_hook_stats()["he_method1"]
+    assert stats.call_count == expected_calls
+    assert stats.name == "he_method1"
+    assert stats.total_time >= 0.0
+    assert stats.max_time >= 0.0
+    assert stats.last_time >= 0.0
+    caller_stats = hc.get_stats()
+    assert caller_stats is not None
+    assert caller_stats.call_count == expected_calls

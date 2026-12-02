@@ -1,0 +1,7 @@
+Added per-hook call statistics: :class:`~pluggy.HookCallStats` snapshots
+(call count and total, maximum and most recent duration in seconds) are
+available through :meth:`~pluggy.PluginManager.get_hook_stats` and
+:meth:`~pluggy.PluginManager.get_hook_call_stats`, and per caller through
+:meth:`~pluggy.HookCaller.get_stats`. Call timing is recorded around every
+hook dispatch and aggregated under a lock, so concurrent calls never lose
+counts and readers always get immutable snapshots.
